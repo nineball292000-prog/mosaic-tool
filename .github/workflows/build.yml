@@ -1,0 +1,83 @@
+name: build
+
+# mainへのpush: Windows用だけ作る（Mac用は無料枠の消費が大きいため）
+# v1.0.0 のようなタグのpush: Windows用とMac用を作り、Releasesに置く
+# 手動実行: Windows用とMac用を作る
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover tests
+      - run: pyinstaller --noconfirm mosaic_tool.spec
+      - name: できた.exeで1枚保存してみる
+        shell: pwsh
+        run: |
+          mkdir sample | Out-Null
+          python -c "from PIL import Image; Image.effect_noise((300, 500), 80).save('sample/a.png')"
+          $p = Start-Process dist/MosaicTool.exe -ArgumentList "--self-test", "sample" -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "timeout" }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path sample/mosaic/a.png)) { throw "self-test failed" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MosaicTool-Windows
+          path: dist/MosaicTool.exe
+          if-no-files-found: error
+
+  mac:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover tests
+      - run: pyinstaller --noconfirm mosaic_tool.spec
+      - name: できた.appで1枚保存してみる
+        run: |
+          mkdir sample
+          python -c "from PIL import Image; Image.effect_noise((300, 500), 80).save('sample/a.png')"
+          QT_QPA_PLATFORM=offscreen dist/MosaicTool.app/Contents/MacOS/MosaicTool --self-test sample
+          test -f sample/mosaic/a.png
+      - run: ditto -c -k --keepParent dist/MosaicTool.app MosaicTool-Mac.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MosaicTool-Mac
+          path: MosaicTool-Mac.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" MosaicTool.exe MosaicTool-Mac.zip --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Windows用は MosaicTool.exe、Mac用（Apple Silicon）は MosaicTool-Mac.zip です。"
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,10 @@
+# 画像は上げない
+*.[pP][nN][gG]
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+mosaic/
+.venv/
+build/
+dist/
+__pycache__/
+.DS_Store

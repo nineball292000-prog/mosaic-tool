@@ -1,24 +1,28 @@
 """モザイクツール: 画像を四角で囲んでモザイクをかけるアプリ（Windows / macOS）。
 
-ネット接続は使わない。元画像は読むだけで、結果は選んだフォルダの中の「mosaic」に保存する。
+ネット接続は使わない。元画像は上書きせず、結果は別のフォルダに保存する。
+元画像に触れるのは、利用者が選んでゴミ箱へ移すときだけ。
 """
 
 import os
 import re
 import sys
 import tempfile
+import unicodedata
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PIL import Image, ImageOps
-from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QFile, QPoint, QRectF, QSettings, QSize, Qt, Signal
 from PySide6.QtGui import (
     QAction, QColor, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QGraphicsPixmapItem, QGraphicsRectItem,
-    QGraphicsScene, QGraphicsView, QLabel, QListWidget, QListWidgetItem, QMainWindow,
-    QMessageBox, QPushButton, QSlider, QSplitter, QStackedWidget, QToolBar, QVBoxLayout,
-    QWidget,
+    QGraphicsScene, QGraphicsView, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu,
+    QMessageBox, QPushButton, QSlider, QSplitter, QStackedWidget, QToolBar, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
 APP_NAME = "モザイクツール"
@@ -27,6 +31,8 @@ JPG_EXTS = {".jpg", ".jpeg"}
 EXTS = {".png"} | JPG_EXTS
 JPG_QUALITY = 90
 MAX_SCALE = 10  # スライダーの右端は最小ブロックの10倍
+THUMB_SIZE = QSize(56, 72)
+THUMB_WORKERS = 4
 FORMATS = [("元と同じ形式", "same"), ("PNG", "png"), ("JPG（品質90）", "jpg")]
 
 
@@ -42,11 +48,27 @@ def natural_key(name):
             for s in re.split(r"(\d+)", name) if s]
 
 
+def name_key(name):
+    """同じファイル名とみなすためのキー（大文字小文字と、濁点の持ち方の違いを無視する）。"""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
 def list_images(folder):
-    return sorted(
-        (p for p in Path(folder).iterdir()
-         if p.suffix.lower() in EXTS and not p.name.startswith(".") and p.is_file()),
-        key=lambda p: natural_key(p.name))
+    folder = Path(folder)
+    with os.scandir(folder) as entries:
+        names = [e.name for e in entries
+                 if Path(e.name).suffix.lower() in EXTS
+                 and not e.name.startswith(".") and e.is_file()]
+    return [folder / n for n in sorted(names, key=natural_key)]
+
+
+def list_names(folder):
+    """フォルダにあるファイル名のキーの集合。フォルダがなければ空。"""
+    try:
+        with os.scandir(folder) as entries:
+            return {name_key(e.name) for e in entries if e.is_file()}
+    except OSError:
+        return set()
 
 
 def load_image(path):
@@ -97,22 +119,46 @@ def render(base, ops):
     return img
 
 
-def output_name(path, fmt, siblings):
-    """保存するファイル名。拡張子が変わるときだけ付け替える。
+def output_names(paths):
+    """画像ごとの {形式: 保存するファイル名}。拡張子が変わるときだけ付け替える。
 
     a.png と a.jpg が両方あるフォルダでは、変換した側を a_jpg.png のようにして衝突を避ける。
     """
-    ext = path.suffix.lower()
-    if fmt == "same" or (fmt == "png" and ext == ".png") or (fmt == "jpg" and ext in JPG_EXTS):
-        return path.name
-    name = f"{path.stem}.{fmt}"
-    taken = {p.name.casefold() for p in siblings}
-    others = {p.stem.casefold() for p in siblings if p != path}
-    if path.stem.casefold() in others:
-        name = f"{path.stem}_{ext[1:]}.{fmt}"
-        while name.casefold() in taken:
-            name = "_" + name
-    return name
+    taken = {name_key(p.name) for p in paths}
+    stems = Counter(name_key(p.stem) for p in paths)
+    result = {}
+    for p in paths:
+        ext = p.suffix.lower()
+        names = {"same": p.name}
+        for fmt, exts in (("png", {".png"}), ("jpg", JPG_EXTS)):
+            name = p.name if ext in exts else f"{p.stem}.{fmt}"
+            if ext not in exts and stems[name_key(p.stem)] > 1:
+                name = f"{p.stem}_{ext[1:]}.{fmt}"
+                while name_key(name) in taken:
+                    name = "_" + name
+            names[fmt] = name
+        result[p] = names
+    return result
+
+
+def output_folder(folder, dest):
+    """保存するフォルダ。destは利用者が指定した保存先（なければNone）。
+
+    指定したときは、別のフォルダの同名画像と混ざらないよう、元フォルダ名で分ける。
+    """
+    if dest is None:
+        return folder / OUT_DIR
+    out = dest / (folder.name or OUT_DIR)
+    if same_folder(out, folder):  # 保存先に元フォルダの親を選んだ場合
+        out = dest / f"{folder.name}_{OUT_DIR}"
+    return out
+
+
+def same_folder(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def save_image(img, dest):
@@ -151,13 +197,46 @@ def to_pixmap(img):
         QImage(data, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888))
 
 
+def make_thumb(path, ratio):
+    """一覧用の縮小画像。文字の位置がそろうよう、同じ大きさの枠の中央に置く。別スレッドで動く。"""
+    reader = QImageReader(str(path))
+    reader.setAutoTransform(True)
+    canvas = QImage(THUMB_SIZE * ratio, QImage.Format.Format_ARGB32_Premultiplied)
+    size = reader.size()
+    if size.isValid():
+        side = max(canvas.width(), canvas.height())
+        reader.setScaledSize(size.scaled(side, side, Qt.AspectRatioMode.KeepAspectRatio))
+    image = reader.read()
+    if image.isNull():
+        return None
+    canvas.fill(Qt.GlobalColor.transparent)
+    thumb = image.scaled(canvas.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+    painter = QPainter(canvas)
+    painter.drawImage((canvas.width() - thumb.width()) // 2,
+                      (canvas.height() - thumb.height()) // 2, thumb)
+    painter.end()
+    canvas.setDevicePixelRatio(ratio)
+    return canvas
+
+
+def move_to_trash(path):
+    """OSのゴミ箱へ移し、ゴミ箱の中での場所を返す（わからなければNone）。完全削除はしない。"""
+    file = QFile(str(path))
+    if not file.moveToTrash():
+        raise OSError(file.errorString())
+    moved = Path(file.fileName()) if file.fileName() else None
+    return moved if moved and moved != path else None
+
+
 # ---------- 画面 ----------
 
 class Doc:
     """画像1枚分の編集内容。画像そのものは持たず、範囲だけを覚える。"""
 
-    def __init__(self, path):
+    def __init__(self, path, names):
         self.path = path
+        self.names = names  # {形式: 保存するファイル名}
         self.ops = []
         self.redo = []
         self.saved_ops = []
@@ -168,7 +247,15 @@ class Doc:
         return self.ops != self.saved_ops
 
 
+class ImageList(QListWidget):
+    def mousePressEvent(self, event):
+        # 右クリックでは表示中の画像を切り替えない
+        if event.button() != Qt.MouseButton.RightButton:
+            super().mousePressEvent(event)
+
+
 class ImageView(QGraphicsView):
+    menu_requested = Signal(QPoint)
     selected = Signal(int, int, int, int)
     zoomed = Signal(float)
 
@@ -190,6 +277,7 @@ class ImageView(QGraphicsView):
         self.fitted = True
         self.start = None
         self.pan = None
+        self.right_click = None  # 右ボタンを押した位置。動かさずに離せばメニュー
 
     def set_pixmap(self, pixmap, reset):
         self.item.setPixmap(pixmap)
@@ -256,6 +344,9 @@ class ImageView(QGraphicsView):
         pos = event.position().toPoint()
         if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
             self.cancel_drag()
+            if event.button() == Qt.MouseButton.RightButton:
+                self.right_click = pos
+                return
             self.pan = pos
             self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
         elif event.button() == Qt.MouseButton.LeftButton and not self.item.pixmap().isNull():
@@ -265,6 +356,12 @@ class ImageView(QGraphicsView):
 
     def mouseMoveEvent(self, event):
         pos = event.position().toPoint()
+        if self.right_click is not None:
+            if ((pos - self.right_click).manhattanLength()
+                    < QApplication.startDragDistance()):
+                return
+            self.pan, self.right_click = self.right_click, None
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
         if self.pan is not None:
             delta, self.pan = pos - self.pan, pos
             h, v = self.horizontalScrollBar(), self.verticalScrollBar()
@@ -274,6 +371,10 @@ class ImageView(QGraphicsView):
             self.band.setRect(self._drag_rect(pos))
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton and self.right_click is not None:
+            self.right_click = None
+            self.menu_requested.emit(event.globalPosition().toPoint())
+            return
         if self.pan is not None:
             if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
                 self.pan = None
@@ -299,11 +400,19 @@ class ImageView(QGraphicsView):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    thumb_ready = Signal(object, object)
+
+    def __init__(self, settings=None):
+        """settingsは保存先を覚えておくQSettings。Noneなら何も記憶しない（テスト用）。"""
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.resize(1200, 800)
+        self.settings = settings
+        saved_dest = settings.value("destination", "") if settings else ""
+        self.dest = Path(saved_dest) if saved_dest else None
         self.folder = None
+        self.saved_names = set()  # 保存先にあるファイル名
+        self.trashed = []  # ゴミ箱へ移した (Doc, ゴミ箱での場所)。後ろが最新
         self.docs = []
         self.doc = None
         self.base = None
@@ -320,13 +429,18 @@ class MainWindow(QMainWindow):
         choose.clicked.connect(self.choose_folder)
         box.addWidget(lead)
         box.addWidget(choose, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.dest_start = self.make_dest_button()
+        box.addWidget(self.dest_start, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        self.list = QListWidget()
-        self.list.setIconSize(QSize(56, 72))
+        self.list = ImageList()
+        self.list.setIconSize(THUMB_SIZE)
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self.show_list_menu)
         self.list.setUniformItemSizes(True)
         self.list.currentRowChanged.connect(self.show_row)
         self.view = ImageView()
         self.view.selected.connect(self.add_region)
+        self.view.menu_requested.connect(lambda pos: self.show_menu(self.doc, pos))
         split = QSplitter()
         split.addWidget(self.list)
         split.addWidget(self.view)
@@ -351,7 +465,10 @@ class MainWindow(QMainWindow):
             act = QAction(text, self)
             act.setShortcuts([QKeySequence(k) for k in keys])
             act.triggered.connect(lambda: slot())
-            act.setToolTip(f"{text}（{act.shortcut().toString(QKeySequence.SequenceFormat.NativeText)}）")
+            act.setAutoRepeat(False)  # 押しっぱなしで次々に保存・移動しないようにする
+            if keys:
+                key = act.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
+                act.setToolTip(f"{text}（{key}）")
             menu.addAction(act)
             bar.addAction(act)
             return act
@@ -361,6 +478,13 @@ class MainWindow(QMainWindow):
         bar.addSeparator()
         self.undo_act = action(edit_menu, "戻す", ["Ctrl+Z"], self.undo)
         self.redo_act = action(edit_menu, "やり直す", ["Ctrl+Shift+Z"], self.redo)
+        bar.addSeparator()
+        edit_menu.addSeparator()
+        self.trash_act = action(
+            edit_menu, "ゴミ箱へ移動",
+            ["Ctrl+Backspace"] if sys.platform == "darwin" else ["Delete"],
+            lambda: self.trash(self.doc))
+        self.restore_act = action(edit_menu, "ゴミ箱から戻す", [], self.restore)
         bar.addSeparator()
         self.view_acts = [
             action(view_menu, "縮小", ["Ctrl+-"], lambda: self.view.zoom_by(1 / 1.25)),
@@ -372,7 +496,11 @@ class MainWindow(QMainWindow):
         self.zoom_label.setMinimumWidth(52)
         self.view.zoomed.connect(lambda z: self.zoom_label.setText(f" {z * 100:.0f}% "))
         bar.addWidget(self.zoom_label)
-        bar.addSeparator()
+
+        self.addToolBarBreak()
+        bar = QToolBar("設定")
+        bar.setMovable(False)
+        self.addToolBar(bar)
 
         # 画像ごとに最小値が違うので、スライダーは「最小の何倍か」を0.1刻みで持つ
         bar.addWidget(QLabel(" 粗さ "))
@@ -393,11 +521,19 @@ class MainWindow(QMainWindow):
             self.format.addItem(text, value)
         bar.addWidget(self.format)
 
-        # 一覧の縮小画像は、操作を止めないよう1枚ずつ作る
-        self.thumb_queue = []
-        self.thumb_timer = QTimer(self)
-        self.thumb_timer.setInterval(0)
-        self.thumb_timer.timeout.connect(self.make_thumb)
+        bar.addSeparator()
+        self.dest_bar = self.make_dest_button()
+        bar.addWidget(self.dest_bar)
+
+        # 一覧の縮小画像は、操作を止めないよう別スレッドで作る
+        self.progress = QLabel()
+        self.statusBar().addPermanentWidget(self.progress)
+        self.pool = ThreadPoolExecutor(THUMB_WORKERS, thread_name_prefix="thumb")
+        self.thumb_todo = {}  # まだ始めていないDoc（順番を保つためdict）
+        self.thumb_running = {}  # 作成中のDoc: Future
+        self.thumb_total = 0
+        self.thumb_ready.connect(self.thumb_finished)
+        self.show_dest()
         self.refresh()
 
     # ----- フォルダ -----
@@ -419,61 +555,120 @@ class MainWindow(QMainWindow):
             return False
         self.folder = Path(folder)
         self.doc = self.base = None
-        self.docs = [Doc(p) for p in paths]
+        names = output_names(paths)
+        self.docs = [Doc(p, names[p]) for p in paths]
         self.list.blockSignals(True)
         self.list.clear()
-        blank = QPixmap(self.list.iconSize())
-        blank.fill(Qt.GlobalColor.transparent)
         for _ in self.docs:
-            self.list.addItem(QListWidgetItem(QIcon(blank), ""))
+            self.list.addItem(self.blank_item())
         self.list.setCurrentRow(-1)
         self.list.blockSignals(False)
-        for row in range(len(self.docs)):
-            self.mark(row)
-        self.thumb_queue = list(range(len(self.docs)))
-        self.thumb_timer.start()
+        self.show_dest()
         self.setWindowTitle(f"{self.folder.name} - {APP_NAME}")
         self.stack.setCurrentIndex(1)
         self.list.setCurrentRow(0)
         self.list.setFocus()
+        self.thumb_todo = dict.fromkeys(self.docs)
+        self.thumb_total = len(self.docs)
+        self.start_thumbs()
         return True
 
-    def make_thumb(self):
-        if not self.thumb_queue:
-            self.thumb_timer.stop()
+    def blank_item(self):
+        blank = QPixmap(THUMB_SIZE)
+        blank.fill(Qt.GlobalColor.transparent)
+        return QListWidgetItem(QIcon(blank), "")
+
+    # ----- 一覧の縮小画像 -----
+
+    def start_thumbs(self):
+        while self.thumb_todo and len(self.thumb_running) < THUMB_WORKERS:
+            doc = self.next_thumb()
+            del self.thumb_todo[doc]
+            self.thumb_running[doc] = self.pool.submit(
+                self.thumb_work, doc, self.devicePixelRatioF())
+        known = {d for d in self.thumb_running if d in self.docs}
+        left = len(self.thumb_todo) + len(known)
+        self.progress.setText(
+            f"縮小画像 {self.thumb_total - left} / {self.thumb_total} " if left else "")
+
+    def next_thumb(self):
+        """一覧で見えている画像を優先する。"""
+        top = self.list.indexAt(QPoint(4, 4)).row()
+        bottom = self.list.indexAt(QPoint(4, self.list.viewport().height() - 4)).row()
+        if top >= 0:
+            for doc in self.docs[top:bottom + 1 if bottom >= 0 else None]:
+                if doc in self.thumb_todo:
+                    return doc
+        return next(iter(self.thumb_todo))
+
+    def thumb_work(self, doc, ratio):
+        try:
+            image = make_thumb(doc.path, ratio)
+        except Exception:  # 縮小画像がなくても操作はできる
+            image = None
+        self.thumb_ready.emit(doc, image)
+
+    def thumb_finished(self, doc, image):
+        self.thumb_running.pop(doc, None)
+        if image is not None and doc in self.docs:  # 別のフォルダに切り替えた後の分は捨てる
+            self.list.item(self.docs.index(doc)).setIcon(QIcon(QPixmap.fromImage(image)))
+        self.start_thumbs()
+
+    # ----- 保存先 -----
+
+    def make_dest_button(self):
+        button = QToolButton()
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(button)
+        menu.addAction("フォルダを指定…", self.choose_dest)
+        menu.addAction(f"画像フォルダの中の「{OUT_DIR}」に戻す", lambda: self.set_dest(None))
+        button.setMenu(menu)
+        return button
+
+    def choose_dest(self):
+        picked = QFileDialog.getExistingDirectory(
+            self, "保存先のフォルダを選ぶ", str(self.dest or self.folder or Path.home()))
+        if not picked:
             return
-        row = self.thumb_queue.pop(0)
-        reader = QImageReader(str(self.docs[row].path))
-        reader.setAutoTransform(True)
-        ratio = self.devicePixelRatioF()
-        size = reader.size()
-        if size.isValid():
-            side = round(72 * ratio)
-            reader.setScaledSize(size.scaled(side, side, Qt.AspectRatioMode.KeepAspectRatio))
-        image = reader.read()
-        if image.isNull():
+        if self.folder and same_folder(picked, self.folder):
+            QMessageBox.warning(
+                self, APP_NAME, "画像のフォルダそのものは保存先にできません。別のフォルダを選んでください。")
             return
-        # 文字の位置がそろうよう、同じ大きさの枠の中央に置く
-        icon = self.list.iconSize()
-        canvas = QPixmap(icon * ratio)
-        canvas.fill(Qt.GlobalColor.transparent)
-        thumb = image.scaled(canvas.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                             Qt.TransformationMode.SmoothTransformation)
-        painter = QPainter(canvas)
-        painter.drawImage((canvas.width() - thumb.width()) // 2,
-                          (canvas.height() - thumb.height()) // 2, thumb)
-        painter.end()
-        canvas.setDevicePixelRatio(ratio)
-        self.list.item(row).setIcon(QIcon(canvas))
+        self.set_dest(Path(picked))
+
+    def set_dest(self, dest):
+        self.dest = dest
+        if self.settings:
+            self.settings.setValue("destination", str(dest) if dest else "")
+        self.show_dest()
+
+    def show_dest(self):
+        """保存先の表示と、一覧の「保存済み」の印を合わせる。"""
+        name = (self.dest.name or str(self.dest)) if self.dest else OUT_DIR
+        if self.folder:
+            tip = str(self.out_folder())
+        else:
+            tip = str(self.dest) if self.dest else f"画像フォルダの中の「{OUT_DIR}」"
+        name = name if len(name) <= 24 else name[:23] + "…"
+        self.dest_start.setText(f"保存先: {name}　")
+        self.dest_bar.setText(f"保存先: {name} ▾")  # ツールバーでは矢印が出ないため
+        for button in (self.dest_start, self.dest_bar):
+            button.setToolTip(tip)
+        if self.folder:
+            self.saved_names = list_names(self.out_folder())
+            for row in range(len(self.docs)):
+                self.mark(row)
+
+    def out_folder(self):
+        return output_folder(self.folder, self.dest)
 
     def out_path(self, doc, fmt):
-        name = output_name(doc.path, fmt, [d.path for d in self.docs])
-        return self.folder / OUT_DIR / name
+        return self.out_folder() / doc.names[fmt]
 
     def mark(self, row):
         """保存済みは「✓」、保存していない変更があれば「●」を付ける。"""
         doc = self.docs[row]
-        saved = any(self.out_path(doc, f).is_file() for _, f in FORMATS)
+        saved = any(name_key(n) in self.saved_names for n in doc.names.values())
         item = self.list.item(row)
         item.setText(f"{'✓' if saved else '　'}{' ●' if doc.dirty else ''} {doc.path.name}")
         item.setToolTip("、".join(
@@ -515,6 +710,8 @@ class MainWindow(QMainWindow):
         self.redo_act.setEnabled(ready and bool(self.doc.redo))
         for act in self.view_acts:
             act.setEnabled(ready)
+        self.trash_act.setEnabled(self.doc is not None)
+        self.restore_act.setEnabled(bool(self.trashed))
         self.slider.setEnabled(ready)
         self.update_block_label()
         if ready:
@@ -537,6 +734,96 @@ class MainWindow(QMainWindow):
             self.doc.ops.append(self.doc.redo.pop())
             self.redraw()
 
+    # ----- ゴミ箱 -----
+
+    def image_menu(self, doc):
+        menu = QMenu(self)
+        menu.addAction("ゴミ箱へ移動", lambda: self.trash(doc))
+        return menu
+
+    def show_menu(self, doc, pos):
+        if doc is not None:
+            menu = self.image_menu(doc)
+            menu.exec(pos)
+            menu.deleteLater()
+
+    def show_list_menu(self, pos):
+        row = self.list.indexAt(pos).row()
+        if row >= 0:
+            self.show_menu(self.docs[row], self.list.viewport().mapToGlobal(pos))
+
+    def trash(self, doc):
+        """元画像をゴミ箱へ移す。保存済みの画像には触らない。"""
+        if doc not in self.docs:
+            return
+        if doc.dirty and not self.ask(
+                f"{doc.path.name} には保存していない変更があります。\n"
+                "保存せずに、元画像をゴミ箱へ移動しますか？", "ゴミ箱へ移動"):
+            return
+        if doc in self.thumb_running:  # Windowsでは読み込み中のファイルを移せない
+            self.thumb_running[doc].result()
+        try:
+            place = move_to_trash(doc.path)
+        except OSError as e:
+            self.error(f"{doc.path.name} をゴミ箱へ移動できませんでした。画像は元の場所にあります。", e)
+            return
+        if place:
+            self.trashed.append((doc, place))
+        row = self.docs.index(doc)
+        self.list.blockSignals(True)
+        del self.docs[row]
+        self.list.takeItem(row)
+        if doc in self.thumb_todo:
+            del self.thumb_todo[doc]
+        self.thumb_total -= 1
+        if doc is self.doc:
+            self.doc = self.base = None
+            if self.docs:
+                self.list.setCurrentRow(min(row, len(self.docs) - 1))
+        self.list.blockSignals(False)
+        if self.doc is None:
+            if self.docs:
+                self.show_row(self.list.currentRow())
+            else:
+                self.view.set_pixmap(QPixmap(), True)
+        self.refresh()
+        saved = any(name_key(n) in self.saved_names for n in doc.names.values())
+        self.statusBar().showMessage(
+            f"{doc.path.name} をゴミ箱へ移動しました"
+            + ("（保存済みの画像は残っています）" if saved else ""))
+
+    def restore(self):
+        """最後にゴミ箱へ移した画像を元の場所に戻す。"""
+        if not self.trashed:
+            return
+        doc, place = self.trashed[-1]
+        try:
+            if doc.path.exists():
+                raise OSError("同じ名前のファイルが元の場所にあります")
+            os.rename(place, doc.path)
+        except OSError as e:
+            # ゴミ箱を空にした場合など。次の画像を戻せるよう、この1枚は候補から外す
+            self.trashed.pop()
+            self.refresh()
+            self.error(f"{doc.path.name} を戻せませんでした。OSのゴミ箱を確認してください。", e)
+            return
+        self.trashed.pop()
+        if doc.path.parent == self.folder:
+            key = natural_key(doc.path.name)
+            row = sum(natural_key(d.path.name) < key for d in self.docs)
+            self.list.blockSignals(True)
+            self.docs.insert(row, doc)
+            self.list.insertItem(row, self.blank_item())
+            self.list.setCurrentRow(row)
+            self.list.blockSignals(False)
+            self.mark(row)
+            self.show_row(row)
+            self.thumb_todo[doc] = None
+            self.thumb_total += 1
+            self.start_thumbs()
+        self.refresh()
+        self.statusBar().showMessage(f"{doc.path.name} を元の場所に戻しました")
+
     # ----- 保存 -----
 
     def save(self):
@@ -545,11 +832,13 @@ class MainWindow(QMainWindow):
         doc = self.doc
         dest = self.out_path(doc, self.format.currentData())
         try:
-            # mosaicが元フォルダを指すリンクだと、元画像を置き換えてしまう
-            if dest.parent.exists() and dest.parent.samefile(self.folder):
-                raise OSError(f"「{OUT_DIR}」が元のフォルダを指しています")
+            if self.dest and not self.dest.is_dir():
+                raise OSError(f"保存先のフォルダが見つかりません: {self.dest}")
+            # 保存先が元フォルダを指すリンクだと、元画像を置き換えてしまう
+            if same_folder(dest.parent, self.folder):
+                raise OSError(f"「{dest.parent.name}」が元のフォルダを指しています")
             if dest.exists() and dest not in doc.written and not self.ask(
-                    f"「{OUT_DIR}」に、前に保存した {dest.name} があります。\n"
+                    f"保存先の「{dest.parent.name}」に、前からある {dest.name} があります。\n"
                     "いま表示している内容で置き換えますか？", "置き換える"):
                 return
             save_image(render(self.base, doc.ops), dest)
@@ -557,6 +846,7 @@ class MainWindow(QMainWindow):
             self.error("保存できませんでした", e)
             return
         doc.written.add(dest)
+        self.saved_names.add(name_key(dest.name))
         doc.saved_ops = list(doc.ops)
         row = self.docs.index(doc)
         self.mark(row)
@@ -585,25 +875,41 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, APP_NAME, f"{title}\n\n{exc}")
 
     def closeEvent(self, event):
-        event.accept() if self.confirm_discard() else event.ignore()
+        if not self.confirm_discard():
+            event.ignore()
+            return
+        self.thumb_todo.clear()
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        event.accept()
 
 
 def self_test(window, folder):
-    """ビルドした実行ファイルの確認用。フォルダの1枚目にモザイクをかけて保存する。"""
+    """ビルドした実行ファイルの確認用。1枚目の保存と、ゴミ箱への往復を試す。"""
+    def fail(title, exc):
+        raise RuntimeError(f"{title}: {exc}")
+
+    window.error = fail
     if not window.open_folder(folder):
         return 1
-    dest = window.out_path(window.doc, "same")
+    doc = window.doc
+    dest = window.out_path(doc, "same")
     window.view.selected.emit(0, 0, window.base.width // 2, window.base.height // 2)
     window.save()
-    return 0 if dest.is_file() else 1
+    window.trash(doc)
+    gone = not doc.path.exists()
+    window.restore()
+    ok = dest.is_file() and gone and doc.path.is_file()
+    window.close()
+    return 0 if ok else 1
 
 
 def main():
     app = QApplication(sys.argv[:1])
     app.setApplicationName(APP_NAME)
-    window = MainWindow()
     if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
-        return self_test(window, sys.argv[2])
+        return self_test(MainWindow(), sys.argv[2])
+    window = MainWindow(QSettings(
+        QSettings.Format.IniFormat, QSettings.Scope.UserScope, "mosaic-tool", "MosaicTool"))
     window.show()
     return app.exec()
 

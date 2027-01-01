@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from PIL import Image
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -61,10 +61,10 @@ class ImageTests(unittest.TestCase):
     def test_output_names(self):
         a, b, c = Path("a.png"), Path("a.jpg"), Path("b.JPEG")
         s = [a, b, c]
-        self.assertEqual(m.output_name(c, "same", s), "b.JPEG")
-        self.assertEqual(m.output_name(c, "jpg", s), "b.JPEG")
-        self.assertEqual(m.output_name(c, "png", s), "b.png")
-        self.assertEqual(m.output_name(b, "png", s), "a_jpg.png")
+        names = m.output_names(s)
+        self.assertEqual(names[a], {"same": "a.png", "png": "a.png", "jpg": "a_png.jpg"})
+        self.assertEqual(names[b], {"same": "a.jpg", "png": "a_jpg.png", "jpg": "a.jpg"})
+        self.assertEqual(names[c], {"same": "b.JPEG", "png": "b.png", "jpg": "b.JPEG"})
 
     def test_metadata_and_modes(self):
         with tempfile.TemporaryDirectory() as d:
@@ -107,6 +107,30 @@ class WindowTests(unittest.TestCase):
         for d in self.w.docs:
             d.saved_ops = list(d.ops)
         self.w.close()
+
+    def wait_thumbs(self):
+        for _ in range(500):
+            if not (self.w.thumb_todo or self.w.thumb_running):
+                return
+            QTest.qWait(10)
+        self.fail("縮小画像が終わらない")
+
+    def names(self):
+        return [d.path.name for d in self.w.docs]
+
+    def fake_trash(self):
+        """本物のゴミ箱を使わず、別フォルダへの移動で代用する。"""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        original = m.move_to_trash
+        self.addCleanup(setattr, m, "move_to_trash", original)
+
+        def move(path):
+            place = Path(tmp.name) / path.name
+            path.rename(place)
+            self.before.pop(path)
+            return place
+        m.move_to_trash = move
 
     def drag(self, a, b):
         v = self.w.view
@@ -180,6 +204,108 @@ class WindowTests(unittest.TestCase):
         self.w.add_region(0, 0, 50, 50)
         self.w.save()
         self.assertEqual(len(errors), 1)
+
+    def test_thumbnails_and_progress(self):
+        self.assertIn("/ 4", self.w.progress.text())
+        self.wait_thumbs()
+        self.assertEqual(self.w.progress.text(), "")
+        for row in range(4):
+            image = self.w.list.item(row).icon().pixmap(m.THUMB_SIZE).toImage()
+            self.assertGreater(image.pixelColor(image.rect().center()).alpha(), 0)
+
+    def test_trash_and_restore(self):
+        w = self.w
+        self.fake_trash()
+        w.save()  # p1を保存してp2へ
+        w.trash(w.docs[0])  # 表示していない画像を移しても、表示は変わらない
+        self.assertEqual((w.doc.path.name, w.list.currentRow()), ("p2.png", 0))
+        self.assertTrue((self.dir / "mosaic" / "p1.png").is_file())
+        w.trash_act.trigger()
+        self.assertEqual((w.doc.path.name, self.names()), ("p10.png", ["p10.png", "q.jpg"]))
+        w.list.setCurrentRow(1)
+        w.trash(w.doc)
+        self.assertEqual(w.doc.path.name, "p10.png")
+        w.trash(w.doc)
+        self.assertEqual((self.names(), w.doc, w.trash_act.isEnabled()), ([], None, False))
+        for _ in range(4):
+            w.restore_act.trigger()
+        self.assertEqual(self.names(), ["p1.png", "p2.png", "p10.png", "q.jpg"])
+        self.assertTrue(all(d.path.is_file() for d in w.docs))
+        self.assertTrue(w.list.item(0).text().startswith("✓"))
+        self.assertFalse(w.restore_act.isEnabled())
+
+    def test_trash_asks_only_when_unsaved_and_failure_keeps_file(self):
+        w, asked, errors = self.w, [], []
+        w.ask = lambda *a: asked.append(a) or False
+        w.error = lambda *a: errors.append(a)
+        w.add_region(0, 0, 50, 50)
+        w.trash(w.doc)
+        self.assertEqual((len(asked), len(w.docs)), (1, 4))
+
+        original = m.move_to_trash
+        self.addCleanup(setattr, m, "move_to_trash", original)
+
+        def broken(path):
+            raise OSError("ゴミ箱がない")
+        m.move_to_trash = broken
+        w.trash(w.docs[1])
+        self.assertEqual((len(asked), len(errors), len(w.docs)), (1, 1, 4))
+
+    def test_real_trash_round_trip(self):
+        w = self.w
+        w.error = lambda *a: self.fail(a)
+        path = w.doc.path
+        w.trash(w.doc)
+        self.assertFalse(path.exists())
+        w.restore()
+        self.assertTrue(path.is_file())
+
+    def test_right_click(self):
+        v, asked, right = self.w.view, [], Qt.MouseButton.RightButton
+        v.menu_requested.disconnect()
+        v.menu_requested.connect(asked.append)
+        v.zoom_by(5)
+        QTest.mouseClick(v.viewport(), right, pos=QPoint(200, 200))
+        self.assertEqual(len(asked), 1)
+        before = v.verticalScrollBar().value()
+        QTest.mousePress(v.viewport(), right, pos=QPoint(200, 200))
+        QTest.mouseMove(v.viewport(), QPoint(200, 150))
+        QTest.mouseRelease(v.viewport(), right, pos=QPoint(200, 150))
+        self.assertEqual((len(asked), v.verticalScrollBar().value()), (1, before + 50))
+        # 一覧の右クリックでは、表示中の画像が変わらない
+        area = self.w.list.visualItemRect(self.w.list.item(2)).center()
+        QTest.mousePress(self.w.list.viewport(), right, pos=area)
+        self.assertEqual(self.w.list.currentRow(), 0)
+        self.assertEqual([a.text() for a in self.w.image_menu(self.w.doc).actions()],
+                         ["ゴミ箱へ移動"])
+
+    def test_destination(self):
+        w, errors = self.w, []
+        w.error = lambda *a: errors.append(a)
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d) / "out"
+            dest.mkdir()
+            ini = str(Path(d) / "s.ini")
+            w.settings = QSettings(ini, QSettings.Format.IniFormat)
+            w.set_dest(dest)
+            w.save()
+            self.assertTrue((dest / self.dir.name / "p1.png").is_file())
+            self.assertFalse((self.dir / "mosaic").exists())
+            self.assertTrue(w.list.item(0).text().startswith("✓"))
+            w.settings.sync()
+            again = m.MainWindow(QSettings(ini, QSettings.Format.IniFormat))
+            self.assertEqual(again.dest, dest)
+            again.close()
+            w.set_dest(None)
+            self.assertFalse(w.list.item(0).text().startswith("✓"))
+            w.set_dest(Path(d) / "missing")
+            w.save()
+            self.assertEqual(len(errors), 1)
+            self.assertFalse((Path(d) / "missing").exists())
+
+    def test_parent_as_destination_never_touches_originals(self):
+        self.assertEqual(m.output_folder(self.dir, self.dir.parent),
+                         self.dir.parent / f"{self.dir.name}_mosaic")
 
 
 if __name__ == "__main__":

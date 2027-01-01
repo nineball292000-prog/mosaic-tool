@@ -12,8 +12,6 @@ WindowsとMacで動きます。ネット接続は使わず、画像やモザイ�
 | Windows（64ビット） | `MosaicTool.exe` |
 | Mac（Apple Silicon） | `MosaicTool-Mac.zip`（展開すると `MosaicTool.app`） |
 
-v1.0.0には、ゴミ箱、保存先の指定、読み込みの進捗表示がありません。これらが入ったWindows用の最新版は、[Actions](https://github.com/nineball292000-prog/mosaic-tool/actions/workflows/build.yml) の実行結果の一番下、「Artifacts」から取れます（GitHubへのログインが必要、保存期間は90日）。
-
 開発元の署名がないため、初回だけ警告が出ます。
 
 - Windows: 「WindowsによってPCが保護されました」と出たら、「詳細情報」→「実行」

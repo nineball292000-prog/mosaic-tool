@@ -19,6 +19,7 @@
 | `tests/test_app.py` | テスト。画面の操作も含む |
 | `mosaic_tool.spec` | PyInstallerの設定。アプリの版もここ |
 | `.github/workflows/build.yml` | 自動ビルド |
+| `LICENSE` | このアプリ自体のライセンス（MIT） |
 | `THIRD_PARTY_LICENSES.txt` | 同梱部品のライセンス。`requirements.txt` の版を変えたら直す |
 
 ## しくみ

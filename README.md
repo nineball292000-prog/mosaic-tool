@@ -93,7 +93,21 @@ py -3.12 -m venv .venv
 `dist` フォルダに `MosaicTool.app` または `MosaicTool.exe` ができます。
 開発の決まりとコードの説明は [AGENTS.md](AGENTS.md) にあります（AI向け）。
 
-## 使っている部品
+## ライセンス
 
-配布している `.exe` と `.app` には、Qt / PySide6（LGPL v3）、Pillow（MIT-CMU）、Pythonなどが入っています。
-一覧とライセンスの全文は [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) にあります。
+ライセンス：MIT（[LICENSE](LICENSE)）
+
+MITの対象は、このリポジトリのコードと文書です。次のライブラリには、それぞれのライセンスが適用されます。
+
+## 使用しているライブラリ
+
+| ライブラリ | ライセンス | `.exe` / `.app` への同梱 |
+| --- | --- | --- |
+| Qt / PySide6 / Shiboken6 | LGPL v3 | あり |
+| Pillow | MIT-CMU（旧表記はHPND） | あり |
+| Python | PSF License | あり |
+| OpenSSL | Apache License 2.0 | あり |
+| PyInstaller | GPL v2以降（作ったアプリの配布を認める例外つき） | 起動部分のみ |
+
+ライセンスの全文、Qt / PySide6のソースコードの入手先、差し替え方は [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) にあります。
+`.exe` や `.app` を再配布するときは、`LICENSE` と `THIRD_PARTY_LICENSES.txt` を必ず添えてください。Qt / PySide6を改変した場合は、改変したソースコードの提供も必要です。

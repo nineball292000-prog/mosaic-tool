@@ -1,13 +1,13 @@
 name: build
 
-# mainへのpush: Windows用だけ作る（Mac用は無料枠の消費が大きいため）
+# mainへのpush: Windows用だけ作る
 # v1.0.0 のようなタグのpush: Windows用とMac用を作り、Releasesに置く
 # 手動実行: Windows用とMac用を作る
 on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths-ignore: ["**.md"]
+    paths-ignore: ["**.md", "THIRD_PARTY_LICENSES.txt"]
   workflow_dispatch:
 
 permissions:
@@ -75,9 +75,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" MosaicTool.exe MosaicTool-Mac.zip --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Windows用は MosaicTool.exe、Mac用（Apple Silicon）は MosaicTool-Mac.zip です。"
+      - run: gh release create "$GITHUB_REF_NAME" MosaicTool.exe MosaicTool-Mac.zip THIRD_PARTY_LICENSES.txt --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Windows用は MosaicTool.exe、Mac用（Apple Silicon）は MosaicTool-Mac.zip です。"
         env:
           GH_TOKEN: ${{ github.token }}

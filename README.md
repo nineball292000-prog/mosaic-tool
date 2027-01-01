@@ -5,14 +5,14 @@
 
 ## ダウンロード
 
-[Releases](https://github.com/nineball292000-prog/mosaic-tool/releases/latest) から取れます。非公開リポジトリなので、GitHubへのログインが必要です。
+[Releases](https://github.com/nineball292000-prog/mosaic-tool/releases/latest) からダウンロードできます。
 
 | パソコン | ファイル |
 | --- | --- |
 | Windows（64ビット） | `MosaicTool.exe` |
 | Mac（Apple Silicon） | `MosaicTool-Mac.zip`（展開すると `MosaicTool.app`） |
 
-リリース前の最新版は、[Actions](https://github.com/nineball292000-prog/mosaic-tool/actions/workflows/build.yml) の実行結果を開き、一番下の「Artifacts」から取れます（保存期間は90日）。
+リリース前の最新版は、[Actions](https://github.com/nineball292000-prog/mosaic-tool/actions/workflows/build.yml) の実行結果を開き、一番下の「Artifacts」から取れます（GitHubへのログインが必要、保存期間は90日）。
 
 どちらも開発元の署名がないため、初回だけ警告が出ます。
 
@@ -60,7 +60,8 @@ Python 3.12で確認しています。`.app` はMac、`.exe` はWindowsでだけ
 Mac:
 
 ```bash
-cd ~/MyAI_WorkSpace/mosaic_tool
+git clone https://github.com/nineball292000-prog/mosaic-tool.git
+cd mosaic-tool
 python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/pyinstaller --noconfirm mosaic_tool.spec
@@ -71,6 +72,8 @@ python3.12 -m venv .venv
 Windows:
 
 ```bat
+git clone https://github.com/nineball292000-prog/mosaic-tool.git
+cd mosaic-tool
 py -3.12 -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 .venv\Scripts\pyinstaller --noconfirm mosaic_tool.spec
@@ -91,3 +94,9 @@ py -3.12 -m venv .venv
 - `mosaic_app.py` … アプリ本体
 - `mosaic_tool.spec` … ビルドの設定
 - `tests/` … テスト
+- `THIRD_PARTY_LICENSES.txt` … 使っている部品のライセンス
+
+## 使っている部品
+
+配布している `.exe` と `.app` には、Qt / PySide6（LGPL v3）、Pillow（MIT-CMU）、Pythonなどが入っています。
+一覧とライセンスの全文は [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) にあります。
